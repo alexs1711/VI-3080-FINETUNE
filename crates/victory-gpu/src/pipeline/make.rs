@@ -1303,18 +1303,24 @@ mod tests {
         );
         assert!(gather_independent.left_out.is_some());
 
+        // vi-3080 leaves `CSComputeSkinning*` out whenever the structure builder
+        // is off, even when `VICTORY_RT_SKIP_DEAD` is off (`VICTORY_RT_SKIN=1`
+        // runs them). The dead-ray policy above does not cover that default.
+        let vi_skin = Some(
+            "poses meshes only for the ray-tracing structures, whose builder is off (VICTORY_RT_SKIN=1 runs it), left out",
+        );
         let rt_skin_under_gather_only = Pending::new_with(
             vec![shader("compute", b"CSComputeSkinningRigidVelocity_1")],
             None,
             gather_only,
         );
-        assert_eq!(rt_skin_under_gather_only.left_out, None);
+        assert_eq!(rt_skin_under_gather_only.left_out, vi_skin);
 
         let rt_skin_default = Pending::new_with(
             vec![shader("compute", b"CSComputeSkinningRigidVelocity_1")],
             None,
             default_off,
         );
-        assert_eq!(rt_skin_default.left_out, None);
+        assert_eq!(rt_skin_default.left_out, vi_skin);
     }
 }
