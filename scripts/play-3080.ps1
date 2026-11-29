@@ -89,7 +89,7 @@ param(
     # Accepted for older command lines: both are the default now.
     [switch]$FastShaders,
     [switch]$BarWindows,
-    [hashtable]$More = @{}
+    [hashtable]$More = @{},
     # 16 GB of RAM and a 10 GB card: keep the card from filling into shared memory, and leave the
     # submitting thread a core on a 6-core / 12-thread CPU. Off by default (the 32 GB / 9800X3D tune stays).
     [switch]$LowMem
