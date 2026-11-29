@@ -233,8 +233,14 @@ struct Api {
 
 pub fn requested() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
+    // Off unless asked. Victory's own FSR 3 path (`streamline::fsr`, the same
+    // `VICTORY_FSR_FRAMEGEN=1`) is the one play uses. This older swap chain
+    // fights that one, so it stays off unless `VICTORY_FSR_VI3080=1`.
     !STOPPED.load(Ordering::Acquire)
-        && *ON.get_or_init(|| std::env::var_os("VICTORY_FSR_FRAMEGEN").is_some_and(|v| v == "1"))
+        && *ON.get_or_init(|| {
+            std::env::var_os("VICTORY_FSR_VI3080").is_some_and(|v| v == "1")
+                && std::env::var_os("VICTORY_FSR_FRAMEGEN").is_some_and(|v| v == "1")
+        })
 }
 
 /// Whether frame generation is switched on now (F6 or the F1 menu switches it).
@@ -505,11 +511,13 @@ impl PreparedFrame {
 
 /// A host list owns the SDK resources it recorded through GPU completion.
 /// Resetting an unsent list frees its frame slot without touching the SDK.
+#[allow(dead_code)] // read when a recorded preparation is submitted; the opt-in swap chain calls it
 pub(crate) struct Preparation {
     _context: Arc<Context>,
     recording: Option<Recording>,
 }
 
+#[allow(dead_code)]
 impl Preparation {
     pub(crate) fn submitted(&self) {
         if let Some(recording) = &self.recording {
@@ -520,6 +528,7 @@ impl Preparation {
 
 struct Recording(Arc<AtomicU8>);
 
+#[allow(dead_code)]
 impl Recording {
     fn submitted(&self) {
         self.0.store(SUBMITTED, Ordering::Release);
@@ -1077,6 +1086,7 @@ fn register_ui(api: &Api, state: &mut State, ui: Option<&ID3D12Resource>) -> boo
     true
 }
 
+#[allow(dead_code)] // the interface texture is registered from the present path when one is supplied
 pub(crate) fn set_ui(ui: Option<&ID3D12Resource>) -> bool {
     let _sdk = SDK.lock().unwrap_or_else(|e| e.into_inner());
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());

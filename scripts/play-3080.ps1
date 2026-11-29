@@ -12,6 +12,11 @@
 #   .\scripts\play-3080.ps1 -RoomForGeometry     the game's vertex, index and constant memory gets card room before textures
 #   .\scripts\play-3080.ps1 -PipelineWait 500    how long a frame may wait for new pipelines, in ms (default 100)
 #   .\scripts\play-3080.ps1 -NoAutoWarm          don't build the pipelines a session met for the first time after it ends
+#   .\scripts\play-3080.ps1 -LowMem -SeriesS -Dlss performance
+#                                            16 GB RAM / 10 GB VRAM: smaller textures, a VRAM budget that
+#                                            leaves the card some room (so Windows does not spill it into
+#                                            slow shared memory), and fewer worker threads so a 6-core CPU
+#                                            still has a core for the submitting thread
 #
 # In the game, F6 switches AMD's frame generation (FSR 3.1, one generated frame between two rendered ones) off and
 # on, and F7 where it runs: async (on the card's compute queue, beside the next frame; the default) or in line
@@ -64,7 +69,7 @@
 #   (warm-3080.ps1, only the new ones: usually seconds to a few minutes), so they don't stall the next session.
 #   Skipped when the game was restarted from the F1 menu; -NoAutoWarm skips it always.
 param(
-    [ValidateSet('off', 'dlaa', 'quality', 'balanced', 'performance')][string]$Dlss = 'balanced',
+    [ValidateSet('off', 'dlaa', 'quality', 'balanced', 'performance', 'ultraperformance')][string]$Dlss = 'balanced',
     [ValidateSet('1440', '1080to1440', '4k')][string]$Res = '1440',
     [switch]$SeriesS,
     [ValidateRange(1, 1000)][int]$Fps = 1000,
@@ -84,7 +89,10 @@ param(
     # Accepted for older command lines: both are the default now.
     [switch]$FastShaders,
     [switch]$BarWindows,
-    [hashtable]$More = @{}
+    [hashtable]$More = @{},
+    # 16 GB of RAM and a 10 GB card: keep the card from filling into shared memory, and leave the
+    # submitting thread a core on a 6-core / 12-thread CPU. Off by default (the 32 GB / 9800X3D tune stays).
+    [switch]$LowMem
 )
 $repo = Split-Path $PSScriptRoot -Parent
 if (-not $Exe) {
@@ -95,6 +103,7 @@ if (-not $Exe) {
     $null = $line -match "^\s*game_dir\s*=\s*'(.+)'\s*$"
     $Exe = Join-Path $Matches[1] 'game_scarlett_master.exe'
 }
+if ($LowMem) { $TextureCap = 1024 }
 $settings = @{
     VICTORY_CARD_WINDOWS_MB = '1024'
     VICTORY_DSTORAGE_IO = 'direct'
@@ -110,7 +119,8 @@ $settings.VICTORY_MENU_PLAY = $MyInvocation.MyCommand.Path
 $settings.VICTORY_MENU_ARGS = "-Exe '$($Exe -replace "'", "''")' -Build $Build -TextureCap $TextureCap" +
     $(if ($NoFrameGen) { ' -NoFrameGen' }) + $(if ($FrameGenOff) { ' -FrameGenOff' }) +
     $(if ($NoFastShaders) { ' -NoFastShaders' }) + $(if ($NoBarWindows) { ' -NoBarWindows' }) +
-    $(if ($RoomForGeometry) { ' -RoomForGeometry' }) + " -PipelineWait $PipelineWait" + $(if ($NoAutoWarm) { ' -NoAutoWarm' })
+    $(if ($RoomForGeometry) { ' -RoomForGeometry' }) + " -PipelineWait $PipelineWait" + $(if ($NoAutoWarm) { ' -NoAutoWarm' }) +
+    $(if ($LowMem) { ' -LowMem' })
 if (-not $NoFastShaders) {
     foreach ($k in (& (Join-Path $PSScriptRoot 'fast-shaders.ps1')).GetEnumerator()) { $settings[$k.Key] = $k.Value }
 }
@@ -149,6 +159,22 @@ if ($RoomForGeometry) {
     $settings.VICTORY_TEXTURE_ROOM_PERCENT = '80'
 }
 if (-not $NoBarWindows) { $settings.VICTORY_WINDOWS_BAR_MB = '1024' }
+if ($LowMem) {
+    # A 10 GB card that fills up spills into shared system memory and the submitting thread waits on
+    # that. 8 GB of budget leaves about 2 GB free. World textures stop at 1024 on a side. Windows of
+    # title memory take 512 MB instead of 1 GB. Worker pools shrink so they do not occupy every
+    # logical processor of a 6-core CPU (the submitting thread is the frame's wall).
+    $settings.VICTORY_VRAM_BUDGET_MB = '8192'
+    $settings.VICTORY_TEXTURE_MAX_DIM = '1024'
+    $settings.VICTORY_CARD_WINDOWS_MB = '512'
+    if (-not $NoBarWindows) { $settings.VICTORY_WINDOWS_BAR_MB = '512' }
+    $settings.VICTORY_TEXTURE_ROOM_PERCENT = '72'
+    $settings.VICTORY_THIN_THREADS = '6'
+    $settings.VICTORY_LAND_THREADS = '2'
+    $settings.VICTORY_PIPELINE_WORKERS = '4'
+    $settings.VICTORY_DSTORAGE_IO = 'direct'
+    Write-Host "Low memory: VRAM budget 8192 MB, texture cap 1024, 6 list threads, 2 landing threads, 4 pipeline workers."
+}
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
 $opts = @{ Exe = $Exe; Dlss = $Dlss; Res = $Res; Fps = $Fps; Build = $Build; NoFrameGenReady = $true; More = $settings }
 if ($SeriesS) { $opts.SeriesS = $true }
