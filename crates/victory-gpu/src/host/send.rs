@@ -109,6 +109,8 @@ fn pass(host: &Host) -> Option<&'static Pass> {
 pub(super) struct Memory {
     buffer: ID3D12Resource,
     data: usize,
+    // Kept with the mapping: the card's address of this upload, for a later reader.
+    #[allow(dead_code)]
     gpu: u64,
     size: u64,
 }

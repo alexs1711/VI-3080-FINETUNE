@@ -22,7 +22,7 @@ param(
     # the title; 4k: the stock Series X output (3840x2160).
     [ValidateSet('1440', '1080to1440', '4k')][string]$Res = '1440',
     # DLSS Super Resolution in place of the title's upscaling; needs NVIDIA Streamline (README).
-    [ValidateSet('off', 'dlaa', 'quality', 'balanced', 'performance')][string]$Dlss = 'quality',
+    [ValidateSet('off', 'dlaa', 'quality', 'balanced', 'performance', 'ultraperformance')][string]$Dlss = 'quality',
     # DLSS Frame Generation (RTX 40 or later, hardware-accelerated GPU scheduling on); needs DLSS.
     [switch]$FrameGen,
     # Frames shown for each one rendered with -FrameGen: 2 to 6 (more than 2 needs an RTX 50; the layer asks the
@@ -66,7 +66,18 @@ if (Test-Path -LiteralPath $menuFile) {
 $fpsWanted = $Fps
 if ($menu.Contains('VICTORY_MENU_CONSOLE')) { $SeriesS = $menu['VICTORY_MENU_CONSOLE'] -eq 'series-s' }
 if ($menu['VICTORY_MENU_RES'] -in '1440', '1080to1440', '4k') { $Res = $menu['VICTORY_MENU_RES'] }
-if ($menu['VICTORY_MENU_DLSS'] -in 'off', 'dlaa', 'quality', 'balanced', 'performance') { $Dlss = $menu['VICTORY_MENU_DLSS'] }
+if ($menu['VICTORY_MENU_DLSS'] -in 'off', 'dlaa', 'quality', 'balanced', 'performance', 'ultraperformance') { $Dlss = $menu['VICTORY_MENU_DLSS'] }
+# Series S picture (F1's SERIES S PICTURE): the scene height is a DLSS mode. Without DLSS the
+# title's own FidelityFX path from anything but 720 stops at the start, so the size is ignored.
+if ($SeriesS -and $Dlss -ne 'off') {
+    switch ($menu['VICTORY_MENU_S_RES']) {
+        '1080' { $Dlss = 'dlaa' }
+        '720' { $Dlss = 'quality' }
+        '626' { $Dlss = 'balanced' }
+        '540' { $Dlss = 'performance' }
+        '360' { $Dlss = 'ultraperformance' }
+    }
+}
 $timesWanted = $FrameGenX
 if ($menu.Contains('VICTORY_MENU_FRAMEGEN')) {
     # 0: off; 2 to 6: that many frames shown for each one rendered (1, from an older file: 2).
@@ -172,12 +183,24 @@ $console = if ($SeriesS) { 'series-s' } else { 'series-x' }
 $settings.VICTORY_MENU_CONSOLE = $console
 $settings.VICTORY_MENU_RES = $Res
 $settings.VICTORY_MENU_DLSS = if ($settings.VICTORY_DLSS -eq '1') { $Dlss } else { 'off' }
+$settings.VICTORY_MENU_S_RES = switch ($settings.VICTORY_MENU_DLSS) {
+    'dlaa' { '1080' }
+    'quality' { '720' }
+    'balanced' { '626' }
+    'performance' { '540' }
+    'ultraperformance' { '360' }
+    default { '720' }
+}
 $settings.VICTORY_MENU_FRAMEGEN = if ($settings.VICTORY_FRAMEGEN -eq '1' -or $settings.VICTORY_FSR_FRAMEGEN -eq '1') { [string]$settings.VICTORY_FRAMEGEN_X } else { '0' }
 $settings.VICTORY_MENU_FG_TYPE = $FgType
 $settings.VICTORY_MENU_FPS = [string]$fpsWanted
 $settings.VICTORY_MENU_FILE = $menuFile
-$settings.VICTORY_MENU_PLAY = $MyInvocation.MyCommand.Path
-$settings.VICTORY_MENU_ARGS = "-Exe '$($Exe -replace "'", "''")' -Build $Build$(if ($FrameGenReady -and -not $NoFrameGenReady) { ' -FrameGenReady' })$(if ($FixedStep) { ' -FixedStep' })"
+# (vi-3080) A launcher that calls this one with its own VICTORY_MENU_PLAY and VICTORY_MENU_ARGS in -More
+# (scripts\play-3080.ps1) is the one the menu starts again, so its settings stay after "SAVE AND RESTART NOW".
+if (-not $More.ContainsKey('VICTORY_MENU_PLAY')) {
+    $settings.VICTORY_MENU_PLAY = $MyInvocation.MyCommand.Path
+    $settings.VICTORY_MENU_ARGS = "-Exe '$($Exe -replace "'", "''")' -Build $Build$(if ($FrameGenReady -and -not $NoFrameGenReady) { ' -FrameGenReady' })$(if ($FixedStep) { ' -FixedStep' })"
+}
 
 $victory = Join-Path $repo "target\$Build\victory.exe"
 if (-not (Test-Path $victory)) {

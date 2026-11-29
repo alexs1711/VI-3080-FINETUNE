@@ -238,7 +238,7 @@ fn text(c: &[f64; COUNTERS], ms: f64, worst: f64, output: (u32, u32), host: &Hos
         format!("{console}  BUILD {}", env!("VICTORY_BUILD")).to_uppercase(),
         picture,
         upscaler(dlss.map(|(mode, _, _, preset)| (mode, preset))),
-        generated(fps, crate::streamline::shown_per_frame()),
+        crate::framegen::panel_line(fps).unwrap_or_else(|| generated(fps, crate::streamline::shown_per_frame())),
         rays.to_owned(),
         format!("GPU BUSY {:.1} MS  WAITS FOR GPU {:.1}", ms - idle, c[3] / 1e3),
         format!("DRAWS {:.0}  DROPPED {:.0}", c[10], c[8]),

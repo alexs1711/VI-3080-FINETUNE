@@ -10,8 +10,9 @@ use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 
-// (The translator's one file is 570 KiB of source.)
-const MAX_FILE_SIZE: usize = 640 * 1024;
+// The shader emitter (`victory-shader` `emit/lower.rs`) is about 695 KiB of
+// source on the 2026-11-29 Victory base. Still our code, not an asset.
+const MAX_FILE_SIZE: usize = 720 * 1024;
 const MAX_ENCODED_RUN: usize = 512;
 
 const ALLOWED_EXTENSIONS: &[&str] = &[

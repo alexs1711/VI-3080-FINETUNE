@@ -955,6 +955,9 @@ pub(crate) fn host_made() -> Option<&'static Host> {
     HOST.get().and_then(|h| h.as_ref())
 }
 
+/// (vi-3080) The window's name, in front of the frame-rate caption.
+const WINDOW_TITLE: &str = "RG4M3R - R4G3";
+
 pub(crate) fn host() -> Option<&'static Host> {
     HOST.get_or_init(|| match create() {
         Ok(host) => Some(host),
@@ -1085,7 +1088,22 @@ fn create() -> anyhow::Result<Host> {
             victory_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
             // (RDNA has waves of 32 and 64, the vendor's older cards of 64 alone.)
             let amd = crate::indirect::amd(&device);
-            victory_shader::emit::set_host_rdna(amd && o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 64);
+            // (vi-3080) `VICTORY_FAST_FLOAT=1`: the console's float
+            // instructions written the short way on any card (which of them:
+            // `VICTORY_RDNA_FLOAT`). The 0-times-anything-is-0 multiply that
+            // nearly every multiply of the title's shaders is costs four more
+            // operations a multiply spelled out (two compares, an or, a
+            // select: a quarter of the operations of its heaviest mesh
+            // programs, profile 14), and one compare where a factor may be
+            // an infinity or no number the short way, exact but for the sign
+            // of a zero. Its own cache of translations: switching it back
+            // needs no new warm-up of what was warmed without it.
+            let fast = std::env::var_os("VICTORY_FAST_FLOAT").is_some_and(|v| v == "1");
+            let rdna = amd && o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 64;
+            if fast && !rdna {
+                tracing::info!(bits = victory_shader::emit::rdna_float(), "float instructions written the short way (VICTORY_FAST_FLOAT=1)");
+            }
+            victory_shader::emit::set_host_rdna(rdna || fast);
         }
         // Every translated shader is SM 6.6: below it each pipeline is refused (E_INVALIDARG),
         // and the title falls over within seconds (Windows 10's own D3D12, 2026-11-27).
@@ -1458,6 +1476,12 @@ pub(crate) struct HostList {
     epoch: std::sync::atomic::AtomicU64,
     /// The title calls that may record into the list ([`HostList::title_call`]).
     title_calls: std::sync::atomic::AtomicU64,
+    /// (vi-3080) As the last barrier on every shader write was recorded: the
+    /// title calls and the indirect executions then, each plus one (0: none
+    /// since the list was reset) ([`HostList::vi_barrier_redundant`]).
+    vi_barrier_mark: [std::sync::atomic::AtomicU64; 2],
+    /// (vi-3080) Indirect executions asked for (not title calls).
+    vi_indirect_calls: std::sync::atomic::AtomicU64,
     /// The run of indirect executions the list's last one belongs to
     /// ([`crate::indirect::merge`]), and its execution if it is held back.
     indirect_run: Mutex<Option<(crate::indirect::merge::Run, Option<crate::indirect::merge::Held>)>>,
@@ -2913,6 +2937,9 @@ struct Deferred {
     /// descriptor heaps): the title may release its objects before it
     /// submits the list.
     kept: Vec<windows::core::IUnknown>,
+    /// (vi-3080) What a host library's commands in the list use, kept until
+    /// the list is reset ([`HostList::vi_keep`]).
+    vi_shared: Vec<Box<dyn std::any::Any + Send>>,
     /// The pipelines [`HostList::bind_pipeline`] kept, by address.
     bound: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// Buffer ranges refreshed since the last title copy (host copy,
@@ -3392,9 +3419,14 @@ const WHY_FENCE: usize = 10;
 /// microseconds settles waited for the card; value waits met by a flight's
 /// bottom-of-pipe write; fence signals set behind flights.
 /// Then: the settles for title memory read, by what read it (a buffer
-/// copy, a fill of upload memory, a texture); page remaps that waited for
-/// flights which may write the pages ([`land_before_remap`]).
-static LATE_STATS: [std::sync::atomic::AtomicU64; 19] = [const { std::sync::atomic::AtomicU64::new(0) }; 19];
+/// copy, a fill of upload memory, a texture).
+/// (vi-3080) 18-21: the settles for title memory read that 15-17 do not
+/// name: a step reading the destination of a copy done in its list
+/// ([`place::read_by`]), and [`card_steps::copied_read_kind`]'s three (a
+/// refresh of another host copy of a card copy's destination, a step of ours
+/// over it, a movie plane). 22: page remaps that waited for flights which
+/// may write the pages ([`land_before_remap`]).
+static LATE_STATS: [std::sync::atomic::AtomicU64; 23] = [const { std::sync::atomic::AtomicU64::new(0) }; 23];
 
 /// Since the last frame-rate line: the microseconds settles waited for the
 /// card, by why they settled (the `WHY_` places).
@@ -3446,7 +3478,11 @@ fn late_blocked(runs: &[&HostList]) -> Option<usize> {
         }
         (line.written.clone(), card_steps::copies(&line))
     };
-    blocked_by(&written, runs, true).or_else(|| card_steps::copied_read(&copies, runs).then_some(WHY_READ))
+    blocked_by(&written, runs, true).or_else(|| {
+        let kind = card_steps::copied_read_kind(&copies, runs)?;
+        LATE_STATS[19 + kind].fetch_add(1, Ordering::Relaxed);
+        Some(WHY_READ)
+    })
 }
 
 /// Whether a small fill of upload memory, or copy of a title buffer, goes on without waiting for
@@ -3688,7 +3724,11 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
             }
         }
     }
-    (!placed.is_empty() && place::read_by(runs, placed)).then_some(WHY_READ)
+    let read = !placed.is_empty() && place::read_by(runs, placed);
+    if read && count {
+        LATE_STATS[18].fetch_add(1, Ordering::Relaxed);
+    }
+    read.then_some(WHY_READ)
 }
 
 /// With flights in the air, after the submission's write-watch asking:
@@ -3974,7 +4014,7 @@ pub(crate) fn land_before_remap(address: u64, len: u64) {
     if !pending {
         return;
     }
-    LATE_STATS[18].fetch_add(1, Ordering::Relaxed);
+    LATE_STATS[22].fetch_add(1, Ordering::Relaxed);
     if relay() {
         // Only until the flights that may write there have landed (the
         // thread that lands them works `written` out anew from those still
@@ -4361,7 +4401,8 @@ fn late_line(frames: f64) {
         "submissions sent ahead per frame: {:.1} in {:.1} settles ({:.1} flights each time), {:.1} ms waiting for the card in them; \
          settled for: a synchronous submission or present {:.1} (pages remapped under flights' writes {:.1}), the card had run them {:.1}, a wait for a memory value {:.1}, \
          title memory changed under shader writes {:.1}, title memory read {:.1} (by a buffer copy {:.1}, a fill of upload memory {:.1}, \
-         a texture {:.1}), a step of ours {:.1}, {} lists in the air {:.1}, \
+         a texture {:.1}; vi-3080: a copy done in its list then read {:.1}, a refresh of a copy the card copied into {:.1}, \
+         a step of ours over a card copy {:.1}, a movie plane over one {:.1}), a step of ours {:.1}, {} lists in the air {:.1}, \
          bottom-of-pipe writes (VICTORY_LATE_WAIT_WRITES=0) {:.1}, a blocking fence wait {:.1}; \
          {:.1} waits for memory values met by a flight's bottom-of-pipe write, {:.1} fence signals set behind flights",
         s[0],
@@ -4369,7 +4410,7 @@ fn late_line(frames: f64) {
         if s[1] > 0.0 { s[11] / s[1] } else { 0.0 },
         s[12] / 1000.0,
         s[WHY_SYNC],
-        s[18],
+        s[22],
         s[WHY_CARD_DONE],
         s[WHY_VALUE],
         s[WHY_STALE],
@@ -4377,6 +4418,10 @@ fn late_line(frames: f64) {
         s[15],
         s[16],
         s[17],
+        s[18],
+        s[19],
+        s[20],
+        s[21],
         s[WHY_RUN],
         late_most(),
         s[WHY_MOST],
@@ -4903,6 +4948,8 @@ impl Host {
                 coming: Mutex::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
                 title_calls: std::sync::atomic::AtomicU64::new(0),
+                vi_barrier_mark: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
+                vi_indirect_calls: std::sync::atomic::AtomicU64::new(0),
                 indirect_run: Mutex::default(),
                 holding: std::sync::atomic::AtomicBool::new(false),
                 has_placed: std::sync::atomic::AtomicBool::new(false),
@@ -6294,6 +6341,7 @@ impl Host {
             let id = run.take_upscale();
             if id != 0 {
                 crate::streamline::submitted(id);
+                crate::framegen::submitted(id);
             }
             let id = run.take_hudless();
             if id != 0 {
@@ -7268,6 +7316,7 @@ impl HostList {
         // Before the epoch moves on below.
         let left_open = self.still_left_open();
         self.changed_something();
+        self.vi_barrier_mark[0].store(0, Ordering::Relaxed);
         self.holding.store(false, Ordering::Relaxed);
         self.has_placed.store(false, Ordering::Relaxed);
         self.mesh_bound.store(false, Ordering::Relaxed);
@@ -7386,6 +7435,47 @@ impl HostList {
     /// The title calls recorded into the list so far.
     pub(crate) fn title_calls(&self) -> u64 {
         self.title_calls.load(Ordering::Relaxed)
+    }
+
+    /// (vi-3080) An indirect execution was asked for: work, for
+    /// [`HostList::vi_barrier_redundant`].
+    pub(crate) fn vi_indirect_called(&self) {
+        self.vi_indirect_calls.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// (vi-3080) Whether a barrier on every shader write would follow the
+    /// last one with nothing recorded between them: no title call that
+    /// records (draws, dispatches, copies, clears, ours at its place) and no
+    /// indirect execution since, in this recording. Such a barrier orders
+    /// nothing the one before did not (`VICTORY_BARRIER_ELIDE=0` records it
+    /// all the same). Asked before the barrier's own call is counted.
+    pub(crate) fn vi_barrier_redundant(&self) -> bool {
+        // 0: off; 1 (unset): as above; `all`, for measuring only: every one
+        // is left out (shaders may then read what others have not finished
+        // writing: flicker, wrong colours).
+        static MODE: OnceLock<u8> = OnceLock::new();
+        let mode = *MODE.get_or_init(|| match std::env::var("VICTORY_BARRIER_ELIDE").as_deref() {
+            Ok("0") => 0,
+            Ok("all") => {
+                tracing::warn!("VICTORY_BARRIER_ELIDE=all: every barrier on every shader write the title asks for is left out (a measurement: expect flicker)");
+                2
+            }
+            _ => 1,
+        });
+        if mode != 1 {
+            return mode == 2;
+        }
+        let mark = self.vi_barrier_mark[0].load(Ordering::Relaxed);
+        mark != 0
+            && mark == self.title_calls() + 1
+            && self.vi_barrier_mark[1].load(Ordering::Relaxed) == self.vi_indirect_calls.load(Ordering::Relaxed) + 1
+    }
+
+    /// (vi-3080) A barrier on every shader write was just recorded, its own
+    /// calls counted.
+    pub(crate) fn vi_barrier_recorded(&self) {
+        self.vi_barrier_mark[1].store(self.vi_indirect_calls.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
+        self.vi_barrier_mark[0].store(self.title_calls() + 1, Ordering::Relaxed);
     }
 
     /// Records the indirect execution held back, if one is: before
@@ -8471,6 +8561,12 @@ impl HostList {
         self.deferred().textures.contains(&key)
     }
 
+    /// (vi-3080) Keeps `object` until the list is reset, which is after its
+    /// last submission has run (AMD's frame generation, `crate::framegen`).
+    pub(crate) fn vi_keep(&self, object: Box<dyn std::any::Any + Send>) {
+        self.deferred().vi_shared.push(object);
+    }
+
     /// The list recorded upscaling `id` (`crate::streamline`).
     pub(crate) fn mark_upscale(&self, id: u64) {
         self.upscale.store(id, Ordering::Relaxed);
@@ -8597,8 +8693,61 @@ impl HostList {
         let (mut us, mut bytes) = (std::time::Duration::ZERO, 0u64);
         #[cfg(feature = "diagnostics")]
         let (mut copies, mut refreshes, mut refreshed) = (0u64, 0u64, 0u64);
-        for (i, step) in self.deferred().copies.iter().enumerate() {
-            if matches!(step, Step::Copy(..) | Step::Fill(..)) && taken(i) {
+        // One guard for the whole walk: a nested `deferred()` would deadlock.
+        let deferred = self.deferred();
+        let mut i = 0;
+        while i < deferred.copies.len() {
+            let step_index = i;
+            i += 1;
+            let step = &deferred.copies[step_index];
+            if matches!(step, Step::Copy(..) | Step::Fill(..)) && taken(step_index) {
+                continue;
+            }
+            // (VICTORY_WIDE_COPIES=1) A run of title-buffer copies that do not
+            // overlap is memcpy'd on the snapshot threads. The journal, the
+            // port notes and the card-copy notes stay on this thread, after
+            // the bytes are in place, in the same order as one-by-one.
+            if wide_copies()
+                && matches!(step, Step::Copy(..))
+                && let Some(n) = wide_copy_run(&deferred.copies, step_index, &taken)
+            {
+                let started = std::time::Instant::now();
+                let jobs: Vec<(usize, usize, usize)> = deferred.copies[step_index..step_index + n]
+                    .iter()
+                    .filter_map(|s| match *s {
+                        Step::Copy(dst, src, len) => Some((dst, src, len)),
+                        _ => None,
+                    })
+                    .collect();
+                batch.fill();
+                batch.title_written();
+                let shared = std::sync::Arc::new(jobs);
+                let copying = std::sync::Arc::clone(&shared);
+                crate::shadow::wide_each(shared.len(), move |j| {
+                    let (dst, src, len) = copying[j];
+                    copy_mapped(dst as *mut u8, src as *const u8, len, true);
+                });
+                let mut copied_bytes = 0u64;
+                for &(dst, src, len) in shared.iter() {
+                    if crate::heap_marks::on() && crate::descriptor::in_shader_heap(dst, len) {
+                        crate::heap_marks::prep_wrote();
+                    }
+                    crate::port::copied(dst, src, len);
+                    crate::watch::wrote(dst, len);
+                    if send::own() {
+                        crate::shadow::send_copied(dst, len);
+                    }
+                    copied_bytes += len as u64;
+                }
+                #[cfg(feature = "diagnostics")]
+                {
+                    copies += shared.len() as u64;
+                }
+                WIDE_COPIES[0].fetch_add(1, Ordering::Relaxed);
+                WIDE_COPIES[1].fetch_add(shared.len() as u64, Ordering::Relaxed);
+                us += started.elapsed();
+                bytes += copied_bytes;
+                i = step_index + n;
                 continue;
             }
             let (started, copied) = match step {
@@ -8907,6 +9056,13 @@ fn submit_split_line(frames: f64) {
         tracing::info!(
             "the heaps' records begun as a submission took the lock, per frame (VICTORY_HEAP_SYNC_FIRST=1): {first:.1}, and \
              {again:.1} begun again after a wait for flights"
+        );
+    }
+    let [wide_runs, wide_copied] = [0, 1].map(|i| WIDE_COPIES[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    if wide_runs > 0.0 {
+        tracing::info!(
+            "title buffer copies done together on worker threads, per frame (VICTORY_WIDE_COPIES=1): {wide_runs:.1} runs, \
+             {wide_copied:.0} copies (their time is inside \"copies and fills\" on the submitting-thread line, as wall time)"
         );
     }
 }
@@ -9241,6 +9397,73 @@ mod written_spans_tests {
         );
         found.sort_unstable();
         assert_eq!(found, [(1, 10, 40), (4, 7, 9)]);
+    }
+}
+
+/// Title-buffer copies of one submission done together on the snapshot
+/// threads (`VICTORY_WIDE_COPIES=1`; off by default). Needs [`wide_refresh`]'s
+/// threads. A run is copied only when no range overlaps another: a copy
+/// reads title memory and writes title memory, and an overlap would race.
+static WIDE_COPIES: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+fn wide_copies() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WIDE_COPIES").is_some_and(|v| v == "1") && wide_refresh())
+}
+
+/// How many steps from `start` are a parallel-safe run of [`Step::Copy`]
+/// (at least 4, at most 64). `None` when the run is too short or two ranges meet.
+fn wide_copy_run(steps: &[Step], start: usize, taken: &impl Fn(usize) -> bool) -> Option<usize> {
+    const MIN: usize = 4;
+    const MAX: usize = 64;
+    let mut ranges = Vec::new();
+    let mut n = 0;
+    while start + n < steps.len() && n < MAX {
+        if taken(start + n) {
+            break;
+        }
+        match steps[start + n] {
+            Step::Copy(dst, src, len) => ranges.push((dst, src, len)),
+            _ => break,
+        }
+        n += 1;
+    }
+    (ranges.len() >= MIN && !copy_ranges_overlap(&ranges)).then_some(n)
+}
+
+/// `(dst, src, len)`: true when any destination meets another destination or
+/// a source, or one copy's own source meets its destination (an overlapping
+/// move, which the parallel memcpy must not do).
+fn copy_ranges_overlap(ranges: &[(usize, usize, usize)]) -> bool {
+    let meets = |a0: usize, a1: usize, b0: usize, b1: usize| a0 < b1 && b0 < a1 && a0 < a1 && b0 < b1;
+    for (i, &(dst, src, len)) in ranges.iter().enumerate() {
+        let (d0, d1) = (dst, dst.saturating_add(len));
+        let (s0, s1) = (src, src.saturating_add(len));
+        if meets(d0, d1, s0, s1) {
+            return true;
+        }
+        for &(od, os, ol) in &ranges[..i] {
+            let (od0, od1) = (od, od.saturating_add(ol));
+            let (os0, os1) = (os, os.saturating_add(ol));
+            if meets(d0, d1, od0, od1) || meets(d0, d1, os0, os1) || meets(s0, s1, od0, od1) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod wide_copy_tests {
+    use super::copy_ranges_overlap;
+
+    #[test]
+    fn separate_copies_can_run_together_and_overlaps_cannot() {
+        assert!(!copy_ranges_overlap(&[(0, 100, 16), (16, 200, 16), (32, 300, 8)]));
+        assert!(copy_ranges_overlap(&[(0, 100, 16), (8, 200, 16)]));
+        assert!(copy_ranges_overlap(&[(0, 100, 32), (64, 16, 16)]));
+        assert!(copy_ranges_overlap(&[(50, 40, 20)]));
+        assert!(!copy_ranges_overlap(&[(0, 0, 0), (8, 16, 4)]));
     }
 }
 
@@ -10419,6 +10642,11 @@ impl Meter {
         );
         crate::indirect::merge::line(frames);
         upq::line(frames);
+        crate::draw::indirect_steps_line(frames);
+        crate::draw::vi_bind::line(frames);
+        crate::draw::vi_merge::line(frames);
+        crate::list::vi_barrier_line(frames);
+        crate::shadow::vi_window_line();
         crate::shadow::exact_line(frames);
         crate::descriptor::sync_line(frames);
         late_line(frames);
@@ -10849,13 +11077,20 @@ impl Meter {
             buffer.truncate(n.max(0) as usize);
             self.caption = Some(buffer);
         }
-        let Some(caption) = &self.caption else { return };
-        // With frame generation showing more frames than are rendered, both rates.
+        if self.caption.is_none() {
+            return;
+        }
+        // With frame generation showing more frames than are rendered, both
+        // rates. (vi-3080) Under this fork's name, not the title's window text.
         let text = match crate::streamline::shown_per_frame() {
-            1 => format!(" | VIctory-NVIDIA {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame"),
-            per => format!(" | VIctory-NVIDIA {fps:.0} fps (frame gen {:.0} fps) {ms:.1} ms/frame {draws:.0} draws/frame", fps * f64::from(per)),
+            1 => format!("{WINDOW_TITLE} | {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame{}", crate::framegen::caption()),
+            per => format!(
+                "{WINDOW_TITLE} | {fps:.0} fps (frame gen {:.0} fps) {ms:.1} ms/frame {draws:.0} draws/frame{}",
+                fps * f64::from(per),
+                crate::framegen::caption()
+            ),
         };
-        let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
+        let mut text: Vec<u16> = text.encode_utf16().collect();
         text.push(0);
         // Setting the text waits for the window's thread (a title thread,
         // which may not pump for a while), so a thread of ours does it and
@@ -10928,7 +11163,7 @@ impl Host {
         let mut presentation = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
         let Presentation { presenter, retry } = &mut *presentation;
         if presenter.is_none() {
-            *presenter = match retry.attempt(Instant::now(), || self.presenter(width, height, format))? {
+            *presenter = match retry.attempt(Instant::now(), || self.presenter(width, height, format, frame))? {
                 Ok(p) => Some(p),
                 Err(e) => {
                     tracing::warn!(error = %e, width, height, format = format.0, "no swap chain");
@@ -10943,7 +11178,7 @@ impl Host {
                 Ok(c) => p.composer = Some(c),
                 Err(e) => {
                     tracing::warn!(error = %e, "two-plane composer not made; showing base plane only");
-                    drop(presenter);
+                    let _ = presenter;
                     return self.present_planes(texture, state_u32, None, frame, video);
                 }
             }
@@ -10952,14 +11187,22 @@ impl Host {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
             crate::streamline::resizing();
-            crate::streamline::fsr::resizing();
-            let resized = retry.attempt(Instant::now(), || {
-                // SAFETY: no back buffer is held; every submission was waited for.
-                unsafe {
-                    p.swap_chain
-                        .ResizeBuffers(BUFFERS, width, height, format, chain_flags(p.tearing))
-                }
-            })?;
+            let resized = if crate::framegen::requested() {
+                // vi-3080's swap chain: drain its presents before the buffers change.
+                let resize = || unsafe {
+                    p.swap_chain.ResizeBuffers(BUFFERS, width, height, format, DXGI_SWAP_CHAIN_FLAG(0))
+                };
+                crate::framegen::resize(frame, width, height, format.0, resize)
+            } else {
+                crate::streamline::fsr::resizing();
+                retry.attempt(Instant::now(), || {
+                    // SAFETY: no back buffer is held; every submission was waited for.
+                    unsafe {
+                        p.swap_chain
+                            .ResizeBuffers(BUFFERS, width, height, format, chain_flags(p.tearing))
+                    }
+                })?
+            };
             match resized {
                 Ok(()) => {
                     if p.format != format {
@@ -10986,7 +11229,7 @@ impl Host {
                 Ok(c) => p.composer = Some(c),
                 Err(e) => {
                     tracing::warn!(error = %e, "two-plane composer not made after resize; showing base plane only");
-                    drop(presenter);
+                    let _ = presenter;
                     return self.present_planes(texture, state_u32, None, frame, video);
                 }
             }
@@ -11046,7 +11289,7 @@ impl Host {
                     ) {
                         copy.close();
                         drop(back);
-                        drop(presenter);
+                        let _ = presenter;
                         tracing::warn!(%err, "could not record display composite; presenting the base plane");
                         return self.present_planes(texture, state_u32, None, frame, video);
                     }
@@ -11201,16 +11444,21 @@ impl Host {
                 video,
             );
             let called = crate::streamline::present_called(&presenting);
-            let shown = p.swap_chain.Present(0, if p.presents_tearing { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) });
-            if shown.is_err() && p.presents_tearing {
-                // A white window on an RTX 5070 at 1440p (2026-11-28): presents that may tear
-                // were not shown. The rest of the run presents at the next refresh.
-                tracing::warn!(code = %shown, frame, "a present shown at once was refused; presenting at the next refresh for the rest of the run");
-                p.presents_tearing = false;
-                let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
-            } else if shown.is_err() && !p.present_refused {
-                p.present_refused = true;
-                tracing::warn!(code = %shown, frame, "a present was refused (logged once)");
+            if crate::framegen::requested() {
+                let hudless = crate::streamline::fsr_hudless(texture);
+                let _ = crate::framegen::present(&p.swap_chain, frame, hudless.as_ref());
+            } else {
+                let shown = p.swap_chain.Present(0, if p.presents_tearing { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) });
+                if shown.is_err() && p.presents_tearing {
+                    // A white window on an RTX 5070 at 1440p (2026-11-28): presents that may tear
+                    // were not shown. The rest of the run presents at the next refresh.
+                    tracing::warn!(code = %shown, frame, "a present shown at once was refused; presenting at the next refresh for the rest of the run");
+                    p.presents_tearing = false;
+                    let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
+                } else if shown.is_err() && !p.present_refused {
+                    p.present_refused = true;
+                    tracing::warn!(code = %shown, frame, "a present was refused (logged once)");
+                }
             }
             crate::streamline::present_returned(called);
             crate::streamline::present_ends(presenting);
@@ -11240,6 +11488,7 @@ impl Host {
         width: u32,
         height: u32,
         format: DXGI_FORMAT,
+        frame: u64,
     ) -> windows::core::Result<Presenter> {
         let hwnd = match title_window() {
             Some(hwnd) => hwnd,
@@ -11266,8 +11515,15 @@ impl Host {
                 ..Default::default()
             };
             // FSR 3 frame generation (where DLSS Frame Generation does not
-            // run): FidelityFX's frame interpolation swap chain.
-            let fsr = crate::streamline::fsr::swap_chain(&factory, &self.queue, hwnd, &desc);
+            // run): FidelityFX's frame interpolation swap chain. vi-3080's
+            // older swap chain (`crate::framegen`) replaces it only when
+            // `VICTORY_FSR_VI3080=1`: two swap chains on the same window fight.
+            let fsr = if crate::framegen::requested() {
+                crate::streamline::fsr_hudless_wanted();
+                crate::framegen::swap_chain(hwnd, &desc, &factory, &self.queue, &self.device, frame)
+            } else {
+                crate::streamline::fsr::swap_chain(&factory, &self.queue, hwnd, &desc)
+            };
             // With frame generation, through Streamline's factory proxy and
             // on its queue proxy: the swap chain is its proxy.
             let proxied = if fsr.is_some() { None } else { crate::streamline::swap_chain_factory(&factory) }.map(|(proxy, queue)| {
@@ -12196,7 +12452,7 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
         CreateWindowExW(
             WINDOW_EX_STYLE(0),
             CLASS,
-            w!("VIctory"),
+            w!("RG4M3R - R4G3"),
             WS_OVERLAPPEDWINDOW | WS_VISIBLE,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
